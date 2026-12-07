@@ -5,8 +5,12 @@
   <title>Winter Storm Verification Dashboard</title>
   <style>
     body { font-family: Arial, sans-serif; margin: 15px; background-color: #f9f9f9; }
-    .select-container { margin-bottom: 20px; }
-    .select-box { padding: 8px 12px; font-size: 15px; width: 300px; border-radius: 4px; border: 1px solid #ccc; background-color: white; }
+    
+    /* Dropdown Container Layout */
+    .controls-row { display: flex; gap: 20px; flex-wrap: wrap; margin-bottom: 20px; }
+    .select-container { display: flex; flex-direction: column; }
+    .select-container label { margin-bottom: 5px; font-weight: bold; color: #003366; }
+    .select-box { padding: 8px 12px; font-size: 15px; width: 260px; border-radius: 4px; border: 1px solid #ccc; background-color: white; }
     
     /* Main 2-Column Grid for Watch vs Warning */
     .dashboard-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; align-items: start; }
@@ -39,16 +43,26 @@
     th, td { border: 1px solid #ddd; padding: 10px; text-align: left; }
     th { background-color: #003366; color: white; }
     tr:nth-child(even) { background-color: #f2f2f2; }
-    .no-data { font-style: italic; color: #777; text-align: center; padding: 20px 0; }
   </style>
 </head>
 <body>
 
-  <div class="select-container">
-    <label for="stormSelect"><strong>Select Winter Storm Event:</strong></label><br>
-    <select id="stormSelect" class="select-box" onchange="updateDashboard()">
-      <option value="">-- Loading storms... --</option>
-    </select>
+  <div class="controls-row">
+    <!-- Dropdown 1: Winter Season -->
+    <div class="select-container">
+      <label for="seasonSelect">1. Select Winter Season:</label>
+      <select id="seasonSelect" class="select-box" onchange="onSeasonChange()">
+        <option value="">-- Loading seasons... --</option>
+      </select>
+    </div>
+
+    <!-- Dropdown 2: Storm Event within Selected Season -->
+    <div class="select-container" id="stormSelectContainer" style="display: none;">
+      <label for="stormSelect">2. Select Winter Storm Event:</label>
+      <select id="stormSelect" class="select-box" onchange="updateDashboard()">
+        <option value="">-- Select a storm --</option>
+      </select>
+    </div>
   </div>
 
   <div class="dashboard-grid">
@@ -126,13 +140,42 @@
   </div>
 
   <script>
-    // Stores grouped storm data by date: { "January_30_2026": { watch: {...}, warning: {...} } }
-    let groupedStorms = {};
-    let dateKeys = [];
+    // Data structure: { "2025-2026": { "January_30_2026": { watch: {...}, warning: {...}, timestamp: 1769731200000 } } }
+    let stormsBySeason = {};
+
+    // Helper: Parse "January_30_2026" into season string ("2025-2026") and sortable timestamp
+    function parseDateInfo(dateKey) {
+      const parts = dateKey.split('_');
+      if (parts.length < 3) {
+        return { season: "Other", timestamp: 0 };
+      }
+
+      const monthName = parts[0];
+      const day = parseInt(parts[1], 10);
+      const year = parseInt(parts[2], 10);
+
+      const months = {
+        January: 0, February: 1, March: 2, April: 3, May: 4, June: 5,
+        July: 6, August: 7, September: 8, October: 9, November: 10, December: 11
+      };
+
+      const monthIndex = months[monthName];
+      if (monthIndex === undefined || isNaN(day) || isNaN(year)) {
+        return { season: "Other", timestamp: 0 };
+      }
+
+      // July (6) through December (11) belong to season YYYY-(YYYY+1)
+      // January (0) through June (5) belong to season (YYYY-1)-YYYY
+      const startYear = monthIndex >= 6 ? year : year - 1;
+      const season = `${startYear}-${startYear + 1}`;
+      const timestamp = new Date(year, monthIndex, day).getTime();
+
+      return { season, timestamp };
+    }
 
     async function loadAllStorms() {
-      const selectBox = document.getElementById("stormSelect");
-      groupedStorms = {};
+      const seasonSelect = document.getElementById("seasonSelect");
+      stormsBySeason = {};
 
       const cacheBuster = `?t=${new Date().getTime()}`;
 
@@ -140,7 +183,10 @@
         const manifestResponse = await fetch(`manifest.json${cacheBuster}`);
         if (!manifestResponse.ok) throw new Error("Could not load manifest.json");
         
-        const stormFiles = await manifestResponse.json();
+        let manifestText = await manifestResponse.text();
+        // Sanitize any trailing commas in manifest.json
+        manifestText = manifestText.replace(/,\s*([\]\}])/g, '$1');
+        const stormFiles = JSON.parse(manifestText);
 
         for (const fileName of stormFiles) {
           try {
@@ -148,10 +194,9 @@
             if (response.ok) {
               const data = await response.json();
               
-              // Extract base date name (e.g. "January_30_2026" from "January_30_2026-Watch.json")
               const cleanFileName = fileName.replace('.json', '');
               let dateKey = cleanFileName;
-              let type = 'watch'; // Default fallback
+              let type = 'watch';
 
               if (cleanFileName.endsWith('-Watch')) {
                 dateKey = cleanFileName.replace('-Watch', '');
@@ -161,12 +206,17 @@
                 type = 'warning';
               }
 
-              if (!groupedStorms[dateKey]) {
-                groupedStorms[dateKey] = { rawName: dateKey };
+              const { season, timestamp } = parseDateInfo(dateKey);
+
+              if (!stormsBySeason[season]) {
+                stormsBySeason[season] = {};
+              }
+              if (!stormsBySeason[season][dateKey]) {
+                stormsBySeason[season][dateKey] = { rawName: dateKey, timestamp };
               }
               
               data._fileName = cleanFileName;
-              groupedStorms[dateKey][type] = data;
+              stormsBySeason[season][dateKey][type] = data;
             }
           } catch (err) {
             console.error(`Error loading ${fileName}:`, err);
@@ -176,33 +226,65 @@
         console.error("Error reading manifest:", err);
       }
 
-      selectBox.innerHTML = "";
-      dateKeys = Object.keys(groupedStorms);
+      seasonSelect.innerHTML = "";
+      // Sort seasons newest first (e.g., "2026-2027", then "2025-2026")
+      const seasons = Object.keys(stormsBySeason).sort().reverse();
 
-      if (dateKeys.length === 0) {
-        selectBox.innerHTML = '<option value="">No storms found</option>';
+      if (seasons.length === 0) {
+        seasonSelect.innerHTML = '<option value="">No seasons found</option>';
         return;
       }
 
-      // Populate dropdown list using clean date strings
-      dateKeys.forEach((dateKey, index) => {
+      seasons.forEach(season => {
         const option = document.createElement("option");
-        option.value = index;
-        option.textContent = dateKey.replace(/_/g, " "); // Displays "January 30 2026"
-        selectBox.appendChild(option);
+        option.value = season;
+        option.textContent = `${season} Season`;
+        seasonSelect.appendChild(option);
+      });
+
+      // Automatically trigger second dropdown population for the most recent season
+      onSeasonChange();
+    }
+
+    function onSeasonChange() {
+      const seasonSelect = document.getElementById("seasonSelect");
+      const stormSelect = document.getElementById("stormSelect");
+      const stormSelectContainer = document.getElementById("stormSelectContainer");
+      const selectedSeason = seasonSelect.value;
+
+      stormSelect.innerHTML = "";
+
+      if (!selectedSeason || !stormsBySeason[selectedSeason]) {
+        stormSelectContainer.style.display = "none";
+        return;
+      }
+
+      // Reveal the second dropdown
+      stormSelectContainer.style.display = "flex";
+
+      const seasonStorms = stormsBySeason[selectedSeason];
+      // Sort storms chronologically within the selected season
+      const sortedDateKeys = Object.keys(seasonStorms).sort(
+        (a, b) => seasonStorms[a].timestamp - seasonStorms[b].timestamp
+      );
+
+      sortedDateKeys.forEach(dateKey => {
+        const option = document.createElement("option");
+        option.value = dateKey;
+        option.textContent = dateKey.replace(/_/g, " ");
+        stormSelect.appendChild(option);
       });
 
       updateDashboard();
     }
 
     function updateDashboard() {
-      const selectBox = document.getElementById("stormSelect");
-      const selectedIndex = selectBox.value;
+      const selectedSeason = document.getElementById("seasonSelect").value;
+      const selectedDateKey = document.getElementById("stormSelect").value;
 
-      if (selectedIndex === "" || !dateKeys[selectedIndex]) return;
+      if (!selectedSeason || !selectedDateKey || !stormsBySeason[selectedSeason][selectedDateKey]) return;
 
-      const dateKey = dateKeys[selectedIndex];
-      const stormGroup = groupedStorms[dateKey];
+      const stormGroup = stormsBySeason[selectedSeason][selectedDateKey];
       const cacheBuster = `?t=${new Date().getTime()}`;
 
       // --- 1. UPDATE WATCH DATA ---
@@ -243,7 +325,6 @@
       document.getElementById(`${type}AgreeArea`).innerText = "N/A";
     }
 
-    // Independent Tab Switcher for Watch & Warning Cards
     function switchTab(type, tab) {
       const conusTab = document.getElementById(`${type}ConusTab`);
       const zoomedTab = document.getElementById(`${type}ZoomedTab`);
